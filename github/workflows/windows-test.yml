@@ -1,0 +1,70 @@
+name: windows-test
+on:
+  push:
+    paths: ['.github/workflows/windows-test.yml', '*.zip']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  install:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install both programs and start them
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $log = "$env:GITHUB_WORKSPACE\result.txt"
+          Set-Content $log "Run $env:GITHUB_RUN_ID"
+          function Note($t) { $t | Tee-Object -FilePath $log -Append }
+          try {
+            Expand-Archive (Get-Item *.zip).FullName pack
+            foreach ($line in Get-Content pack\SHA256SUMS.txt) {
+              $hash, $name = $line -split '\s+', 2
+              if ((Get-FileHash (Join-Path pack $name)).Hash -ne $hash) { throw "bad checksum: $name" }
+            }
+            Note "PASS checksums"
+            foreach ($app in 'Central', 'Client') {
+              $exe = (Get-ChildItem pack -Recurse -Filter "CONNECT-$app-Setup-*.exe").FullName
+              $p = Start-Process $exe -ArgumentList '/S' -Wait -PassThru
+              $dir = "$env:LOCALAPPDATA\CONNECT\$app"
+              if ($p.ExitCode -ne 0 -or -not (Test-Path "$dir\VERSION")) { throw "$app setup failed ($($p.ExitCode))" }
+              Note "PASS $app setup"
+            }
+            $env:CONNECT_ADMIN_EMAIL = 'owner@example.com'
+            $env:CONNECT_ADMIN_PASSWORD = [guid]::NewGuid().ToString()
+            $central = "$env:LOCALAPPDATA\CONNECT\Central"
+            $server = Start-Process python -ArgumentList 'quickstart.py', '--no-browser' -WorkingDirectory $central -PassThru -RedirectStandardOutput server.log -RedirectStandardError server.err
+            $ok = $false
+            foreach ($i in 1..120) {
+              Start-Sleep 5
+              try { Invoke-RestMethod http://127.0.0.1:8000/api/health | Out-Null; $ok = $true; break } catch {}
+              if ($server.HasExited) { break }
+            }
+            if (-not $ok) { Get-Content server.log, server.err -Tail 25 | ForEach-Object { Note $_ }; throw "server did not start" }
+            Note "PASS server started"
+            Set-Location "$env:LOCALAPPDATA\CONNECT\Client"
+            python -m venv .venv
+            .venv\Scripts\python.exe -m pip install -q -r requirements.txt
+            if ($LASTEXITCODE -ne 0) { throw "client requirements failed" }
+            .venv\Scripts\python.exe 02-WINDOWS-SOFTWARE\CONNECT-Client\application\run_client.py --self-check
+            if ($LASTEXITCODE -ne 0) { throw "client self-check failed" }
+            Note "PASS client self-check"
+            Note "RESULT: PASSED"
+          } catch {
+            Note "RESULT: FAILED - $_"
+            exit 1
+          } finally {
+            if ($server) { taskkill /T /F /PID $server.Id | Out-Null }
+          }
+      - name: Save the result
+        if: always()
+        shell: bash
+        run: |
+          git config user.name test && git config user.email test@example.com
+          git add result.txt && git commit -m "Windows test result" && git push
